@@ -35,7 +35,7 @@ The project follows these steps:
 
 1. **Data Preprocessing:** Load transaction records and clean transaction amounts and timestamps.
 2. **Feature Engineering:** Extract hour, weekday, night-time indicators, and log-transformed transaction amounts.
-3. **Temporal Features:** Generate trailing 1-hour and 24-hour transaction count and amount features using only earlier transactions.
+3. **Temporal Features:** Generate trailing 1-hour and 24-hour transaction count and amount features using only earlier transactions. These cover all cards together, because the data has no card or customer ID.
 4. **Categorical Encoding:** Fit categorical encoders using the training period only.
 5. **Chronological Splitting:** Divide the dataset into 70% training, 15% validation, and 15% testing.
 6. **Model Training:** Train a Random Forest classifier with balanced class weighting.
@@ -62,7 +62,7 @@ The project follows these steps:
 | Testing Split | 15% |
 | Input Features | 43 |
 | Threshold Selection | Validation F2-score |
-| Selected Threshold | 0.269280 |
+| Selected Threshold | 0.33 |
 
 ## Model Performance
 
@@ -72,27 +72,29 @@ The model was evaluated on a chronological test dataset containing 14,999 transa
 
 | Metric | Default Threshold (0.50) | Tuned Threshold |
 |---|---:|---:|
-| Precision | 0.8458 | 0.5631 |
-| Recall | 0.6138 | 0.7239 |
-| F2-Score | 0.6494 | 0.6848 |
+| Precision | 0.8000 | 0.5882 |
+| Recall | 0.6343 | 0.7276 |
+| F2-Score | 0.6617 | 0.6947 |
 
 Additional test metrics:
 
 | Metric | Result |
 |---|---:|
-| Average Precision | 0.7506 |
-| ROC-AUC | 0.9455 |
+| Average Precision | 0.7494 |
+| ROC-AUC | 0.9432 |
 
 The validation-selected threshold improves fraud recall and F2-score compared with the default threshold, while reducing precision. This demonstrates the trade-off between detecting more fraudulent transactions and generating additional false-positive alerts.
 
+These numbers come from running `train_model.py` with scikit-learn 1.9.1. Other library versions can give slightly different results.
+
 ### Confusion Matrix
 
-At the validation-selected threshold:
+At the validation-selected threshold, the model caught 390 of 536 frauds, with 273 false alarms:
 
 | Actual / Predicted | Legitimate | Fraud |
 |---|---:|---:|
-| Legitimate | 14,162 | 301 |
-| Fraud | 148 | 388 |
+| Legitimate | 14,190 | 273 |
+| Fraud | 146 | 390 |
 
 ## Results and Visualizations
 
@@ -147,7 +149,7 @@ credit-card-fraud-detection/
     └── fraud_predictions.csv
 ```
 
-**Note:** The `outputs/` directory is generated when the training script runs. Large model and prediction files may be excluded from GitHub through `.gitignore`.
+**Note:** The `outputs/` directory is generated when the training script runs. The trained model (`fraud_model.joblib`) is not stored on GitHub.
 
 ## Installation and Setup
 
@@ -226,6 +228,7 @@ After successful execution, the script generates the `outputs/` directory contai
 
 ### Current Limitations
 
+- Almost all the data comes from two days (13-14 October 2020), so results may not hold over longer periods.
 - Customer and call-history datasets are not yet integrated.
 - The project is an experimental academic baseline, not a production payment-fraud prevention system.
 - Threshold optimization involves a trade-off between precision and recall.

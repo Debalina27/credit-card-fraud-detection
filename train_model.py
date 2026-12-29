@@ -1,148 +1,247 @@
-"""Train a leakage-safe credit-card fraud detection baseline.
+"""Train and evaluate a credit card fraud detection model.
 
-Uses Transaction.csv only. Customer.csv and Call_history.csv are included in
-this repository but are not joined into this model because no verified key
-mapping is implemented in the supplied notebook.
+Uses Transaction.csv only. Transactions are split by time: the oldest 70% train
+the model, the next 15% choose the alert threshold, and the newest 15% are used
+once, for the final test.
+
+Run with: python train_model.py
 """
-from pathlib import Path
+
 import json
+from pathlib import Path
+
 import joblib
+import matplotlib
+
+matplotlib.use("Agg")  # save charts without opening a window
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
+    ConfusionMatrixDisplay,
+    PrecisionRecallDisplay,
+    RocCurveDisplay,
     average_precision_score,
     classification_report,
     confusion_matrix,
+    fbeta_score,
+    precision_recall_curve,
+    precision_score,
+    recall_score,
     roc_auc_score,
 )
 
 ROOT = Path(__file__).resolve().parent
 DATA_PATH = ROOT / "Transaction.csv"
 OUTPUT_DIR = ROOT / "outputs"
-OUTPUT_DIR.mkdir(exist_ok=True)
 TARGET = "Fraud"
-DROP_COLUMNS = ["Transaction ID", "DateTime", "Shipping Address", TARGET]
+NOT_FEATURES = [
+    "Transaction ID", "Date", "Time", "DateTime", "Shipping Address", TARGET
+]
+TRAIN_SHARE = 0.70
+VALIDATION_SHARE = 0.15
 
 
 def load_and_prepare(path: Path) -> pd.DataFrame:
+    """Load the transactions, clean them and add time-based features."""
     df = pd.read_csv(path)
-    required = {"Date", "Time", "Amount", TARGET}
-    missing = required - set(df.columns)
+    missing = {"Date", "Time", "Amount", TARGET} - set(df.columns)
     if missing:
-        raise ValueError(f"Dataset is missing required columns: {sorted(missing)}")
+        raise ValueError(f"Dataset is missing columns: {sorted(missing)}")
 
-    # Parse transaction time and clean the amount.
     df["DateTime"] = pd.to_datetime(
-        df["Date"].astype(str).str.strip() + " " + df["Time"].astype(str).str.strip(),
+        df["Date"].astype(str).str.strip()
+        + " " + df["Time"].astype(str).str.strip(),
         format="%d-%b-%y %H",
         errors="coerce",
     )
     df["Amount"] = pd.to_numeric(
-        df["Amount"].astype(str).str.replace("£", "", regex=False).str.replace(",", "", regex=False),
+        df["Amount"].astype(str).str.replace("[£,]", "", regex=True),
         errors="coerce",
     )
     df[TARGET] = pd.to_numeric(df[TARGET], errors="coerce")
-    df = df.dropna(subset=["DateTime", "Amount", TARGET]).copy()
-    df[TARGET] = df[TARGET].astype(int)
+    df = df.dropna(subset=["DateTime", "Amount", TARGET])
     df = df[df[TARGET].isin([0, 1])].copy()
-    df = df.sort_values("DateTime").reset_index(drop=True)
+    df[TARGET] = df[TARGET].astype(int)
+
+    # A stable sort gives the same split on every computer.
+    df = df.sort_values("DateTime", kind="stable").reset_index(drop=True)
 
     df["Hour"] = df["DateTime"].dt.hour
     df["WeekdayIndex"] = df["DateTime"].dt.weekday
     df["IsNight"] = df["Hour"].between(0, 6).astype(int)
     df["LogAmount"] = np.log1p(df["Amount"].clip(lower=0))
 
-    # Shift(1) ensures each transaction only uses earlier transaction history.
-    time_indexed = df.set_index("DateTime")
-    df["TxnsLast1H"] = time_indexed["Amount"].rolling("1h", closed="left").count().to_numpy()
-    df["TxnsLast24H"] = time_indexed["Amount"].rolling("24h", closed="left").count().to_numpy()
-    df["AmtLast1H"] = time_indexed["Amount"].rolling("1h", closed="left").sum().to_numpy()
-    df["AmtLast24H"] = time_indexed["Amount"].rolling("24h", closed="left").sum().to_numpy()
+    # Activity across all cards. closed="left" leaves out the current hour, so
+    # a transaction only sees earlier ones.
+    amounts = df.set_index("DateTime")["Amount"]
+    for hours in (1, 24):
+        window = amounts.rolling(f"{hours}h", closed="left")
+        df[f"TxnsLast{hours}H"] = window.count().to_numpy()
+        df[f"AmtLast{hours}H"] = window.sum().to_numpy()
 
     return df
 
 
-def main() -> None:
-    df = load_and_prepare(DATA_PATH)
+def encode(train: pd.DataFrame, *others: pd.DataFrame) -> list[pd.DataFrame]:
+    """One-hot encode using only the categories seen in training."""
+    def dummies(part, **options):
+        features = part.drop(columns=NOT_FEATURES, errors="ignore")
+        text = features.select_dtypes(exclude="number").columns.tolist()
+        return pd.get_dummies(features, columns=text, dtype=int, **options)
 
-    # Chronological holdout: oldest 80% for training, newest 20% for testing.
-    split_position = int(len(df) * 0.8)
-    train = df.iloc[:split_position].copy()
-    test = df.iloc[split_position:].copy()
-    if train.empty or test.empty:
-        raise ValueError("Not enough valid rows for a chronological train/test split.")
+    encoded = [dummies(train, drop_first=True)]
+    columns = encoded[0].columns
+    # Keep every category here and let reindex pick the training columns.
+    encoded += [
+        dummies(part).reindex(columns=columns, fill_value=0)
+        for part in others
+    ]
+    return [part.fillna(0) for part in encoded]
 
-    # Separate the chronological holdout BEFORE fitting categorical encoding.
-    # This prevents categories appearing only in the future test period from
-    # influencing the training feature schema.
-    feature_source = df.drop(columns=DROP_COLUMNS + ["Date", "Time"], errors="ignore")
-    X_raw = feature_source.drop(columns=[TARGET], errors="ignore")
-    categorical = X_raw.select_dtypes(include=["object", "category"]).columns.tolist()
-    X_train_raw = X_raw.iloc[:split_position].copy()
-    X_test_raw = X_raw.iloc[split_position:].copy()
 
-    X_train = pd.get_dummies(
-        X_train_raw, columns=categorical, drop_first=True, dtype=int
+def best_f2_threshold(y_true, probabilities) -> float:
+    """Return the threshold with the highest F2-score (recall counts more)."""
+    precision, recall, thresholds = precision_recall_curve(
+        y_true, probabilities
     )
-    X_test = pd.get_dummies(
-        X_test_raw, columns=categorical, drop_first=True, dtype=int
-    )
-    # Ignore unseen test-only categories safely; preserve the training schema.
-    X_test = X_test.reindex(columns=X_train.columns, fill_value=0)
-    X_train = X_train.replace([np.inf, -np.inf], np.nan).fillna(0)
-    X_test = X_test.replace([np.inf, -np.inf], np.nan).fillna(0)
+    precision, recall = precision[:-1], recall[:-1]
+    f2 = 5 * precision * recall / np.maximum(4 * precision + recall, 1e-12)
+    return float(thresholds[np.argmax(f2)])
 
-    # Explicitly exclude target and identifiers from model inputs.
-    feature_columns = X_train.columns.tolist()
-    y_train = train[TARGET]
-    y_test = test[TARGET]
 
-    model = RandomForestClassifier(
-        n_estimators=200,
-        class_weight="balanced",
-        random_state=42,
-        n_jobs=-1,
-    )
-    model.fit(X_train, y_train)
-
-    predictions = model.predict(X_test)
-    probabilities = model.predict_proba(X_test)[:, 1]
-
-    report = classification_report(y_test, predictions, output_dict=True, zero_division=0)
-    metrics = {
-        "rows_used": int(len(df)),
-        "training_rows": int(len(train)),
-        "testing_rows": int(len(test)),
-        "fraud_rate_overall": float(df[TARGET].mean()),
-        "fraud_rate_test": float(y_test.mean()),
-        "feature_count": int(len(feature_columns)),
-        "confusion_matrix_labels_0_1": confusion_matrix(y_test, predictions, labels=[0, 1]).tolist(),
-        "classification_report": report,
-        "average_precision": float(average_precision_score(y_test, probabilities)),
-        "roc_auc": float(roc_auc_score(y_test, probabilities)) if y_test.nunique() == 2 else None,
+def evaluate(y_true, probabilities, threshold: float) -> dict:
+    predicted = (probabilities >= threshold).astype(int)
+    return {
+        "threshold": threshold,
+        "precision": float(precision_score(y_true, predicted, zero_division=0)),
+        "recall": float(recall_score(y_true, predicted, zero_division=0)),
+        "f2": float(fbeta_score(y_true, predicted, beta=2, zero_division=0)),
+        "confusion_matrix_labels_0_1": confusion_matrix(
+            y_true, predicted, labels=[0, 1]
+        ).tolist(),
+        "classification_report": classification_report(
+            y_true, predicted, output_dict=True, zero_division=0
+        ),
     }
 
-    # Save model together with the exact feature order used at training time.
-    joblib.dump({"model": model, "feature_columns": feature_columns}, OUTPUT_DIR / "fraud_model.joblib")
-    with (OUTPUT_DIR / "metrics.json").open("w", encoding="utf-8") as f:
-        json.dump(metrics, f, indent=2)
 
-    results = test[[c for c in ["Transaction ID", "DateTime", "Amount", TARGET] if c in test.columns]].copy()
-    results["Predicted_Fraud"] = predictions
-    results["Fraud_Probability"] = probabilities
-    results.to_csv(OUTPUT_DIR / "fraud_predictions.csv", index=False)
+def save_charts(y_true, probabilities, threshold, importance) -> None:
+    def save(name):
+        plt.tight_layout()
+        plt.savefig(OUTPUT_DIR / name, dpi=150)
+        plt.close()
 
-    print("Training completed.")
-    print(f"Rows: {len(df):,} | Train: {len(train):,} | Test: {len(test):,}")
-    print(f"Features: {len(feature_columns)}")
-    print("Confusion matrix (labels 0, 1):")
-    print(np.array(metrics["confusion_matrix_labels_0_1"]))
-    print(classification_report(y_test, predictions, digits=4, zero_division=0))
-    print(f"Average precision: {metrics['average_precision']:.4f}")
-    if metrics["roc_auc"] is not None:
-        print(f"ROC-AUC: {metrics['roc_auc']:.4f}")
-    print(f"Saved outputs to: {OUTPUT_DIR}")
+    ConfusionMatrixDisplay.from_predictions(
+        y_true, probabilities >= threshold,
+        display_labels=["Legitimate", "Fraud"], cmap="Blues", values_format=",",
+    )
+    plt.title(f"Test set, threshold {threshold:.3f}")
+    save("confusion_matrix.png")
+
+    PrecisionRecallDisplay.from_predictions(y_true, probabilities)
+    plt.title("Precision-recall curve, test set")
+    save("precision_recall_curve.png")
+
+    RocCurveDisplay.from_predictions(y_true, probabilities)
+    plt.title("ROC curve, test set")
+    save("roc_curve.png")
+
+    top = importance.head(15).iloc[::-1]
+    plt.figure(figsize=(9, 6))
+    plt.barh(top["feature"], top["importance"])
+    plt.xlabel("Importance")
+    plt.title("Top 15 features")
+    save("feature_importance.png")
+
+
+def main() -> None:
+    df = load_and_prepare(DATA_PATH)
+    train_end = int(len(df) * TRAIN_SHARE)
+    validation_end = int(len(df) * (TRAIN_SHARE + VALIDATION_SHARE))
+    train = df.iloc[:train_end]
+    validation = df.iloc[train_end:validation_end]
+    test = df.iloc[validation_end:]
+
+    x_train, x_validation, x_test = encode(train, validation, test)
+
+    model = RandomForestClassifier(
+        n_estimators=200, class_weight="balanced", random_state=42, n_jobs=-1
+    )
+    model.fit(x_train, train[TARGET])
+
+    validation_scores = model.predict_proba(x_validation)[:, 1]
+    threshold = best_f2_threshold(validation[TARGET], validation_scores)
+
+    test_scores = model.predict_proba(x_test)[:, 1]
+    chosen = evaluate(validation[TARGET], validation_scores, threshold)
+    default = evaluate(test[TARGET], test_scores, 0.5)
+    tuned = evaluate(test[TARGET], test_scores, threshold)
+
+    metrics = {
+        "dataset": DATA_PATH.name,
+        "rows_used": len(df),
+        "split_method": "chronological 70% train / 15% validation / 15% test",
+        "training_rows": len(train),
+        "validation_rows": len(validation),
+        "testing_rows": len(test),
+        "fraud_rate_train": float(train[TARGET].mean()),
+        "fraud_rate_validation": float(validation[TARGET].mean()),
+        "fraud_rate_test": float(test[TARGET].mean()),
+        "feature_count": x_train.shape[1],
+        "threshold_selection": "maximum F2 on validation set only",
+        "selected_threshold": threshold,
+        "validation_threshold_metrics": {
+            f"validation_{name}": chosen[name]
+            for name in ("f2", "precision", "recall")
+        },
+        "test_default_threshold_0_5": default,
+        "test_tuned_threshold": tuned,
+        "test_average_precision": float(
+            average_precision_score(test[TARGET], test_scores)
+        ),
+        "test_roc_auc": float(roc_auc_score(test[TARGET], test_scores)),
+    }
+
+    importance = pd.DataFrame({
+        "feature": x_train.columns,
+        "importance": model.feature_importances_,
+    }).sort_values("importance", ascending=False)
+
+    predictions = test[["Transaction ID", "DateTime", "Amount", TARGET]].assign(
+        Predicted_Fraud_Default_0_5=(test_scores >= 0.5).astype(int),
+        Predicted_Fraud_Tuned=(test_scores >= threshold).astype(int),
+        Fraud_Probability=test_scores,
+    )
+
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    joblib.dump(
+        {
+            "model": model,
+            "feature_columns": x_train.columns.tolist(),
+            "threshold": threshold,
+        },
+        OUTPUT_DIR / "fraud_model.joblib",
+    )
+    (OUTPUT_DIR / "metrics.json").write_text(
+        json.dumps(metrics, indent=2), encoding="utf-8"
+    )
+    importance.to_csv(OUTPUT_DIR / "feature_importance.csv", index=False)
+    predictions.to_csv(OUTPUT_DIR / "fraud_predictions.csv", index=False)
+    save_charts(test[TARGET], test_scores, threshold, importance)
+
+    print(f"Rows: {len(df):,} | Train: {len(train):,} | "
+          f"Validation: {len(validation):,} | Test: {len(test):,}")
+    print(f"Features: {x_train.shape[1]}")
+    print(f"Threshold chosen on validation data: {threshold:.6f}")
+    for name, result in (("0.50", default), ("tuned", tuned)):
+        print(f"Test, {name} threshold: precision {result['precision']:.4f}, "
+              f"recall {result['recall']:.4f}, F2 {result['f2']:.4f}, "
+              f"confusion matrix {result['confusion_matrix_labels_0_1']}")
+    print(f"Average precision: {metrics['test_average_precision']:.4f}")
+    print(f"ROC-AUC: {metrics['test_roc_auc']:.4f}")
+    print(f"Saved to: {OUTPUT_DIR}")
 
 
 if __name__ == "__main__":
